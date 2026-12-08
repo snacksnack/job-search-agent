@@ -64,9 +64,14 @@ def _search_blob(r):
     ])
 
 
+def _score(r):
+    """A role's matchPercent, with a missing or null score read as 0 (RC1-752)."""
+    return r.get("matchPercent") or 0
+
+
 def _role_sort_key(r):
     """Default board/table ordering: priority domains first, then match desc."""
-    return (not r.get("isPriorityDomain", False), -r.get("matchPercent", 0))
+    return (not r.get("isPriorityDomain", False), -_score(r))
 
 
 # ----------------------------------------------------------- interview-prep view
@@ -281,9 +286,9 @@ def _card(r, dec):
                          ("offer", "Offer"), ("rejected", "Rejected"), ("hidden", "Hidden")))
 
     return f"""
-    <div class="{classes}" data-id="{esc(rid)}" data-status="{esc(status)}" data-search="{esc(blob)}" data-priority="{'1' if pri else '0'}" data-prep="{'1' if prep else '0'}" data-closed="{'1' if closed else '0'}" data-added="{esc(added or '')}" data-score="{r.get('matchPercent', 0)}">
+    <div class="{classes}" data-id="{esc(rid)}" data-status="{esc(status)}" data-search="{esc(blob)}" data-priority="{'1' if pri else '0'}" data-prep="{'1' if prep else '0'}" data-closed="{'1' if closed else '0'}" data-added="{esc(added or '')}" data-score="{_score(r)}">
       <div class="card-head">
-        <div class="match">{r.get('matchPercent', 0)}</div>
+        <div class="match">{_score(r)}</div>
         <div class="title-wrap">
           <div class="role-title">{esc(r.get('title'))}</div>
           <div class="company">{esc(r.get('company'))}</div>
@@ -327,7 +332,7 @@ def render_html(jobs, state, run_date=None):
     active = [r for r in roles_sorted
               if (decisions.get(r["id"], {}).get("status") or "new").lower() not in (APPLIED_STATUSES | {"hidden"})
               and not r.get("closed")]
-    top_match = max((r.get("matchPercent", 0) for r in active), default=0)
+    top_match = max((_score(r) for r in active), default=0)
 
     cards = "".join(_card(r, decisions.get(r["id"], {})) for r in roles_sorted)
 
@@ -410,8 +415,8 @@ def _row(r, dec):
     title_key = esc((r.get("title") or "").lower())
 
     return f"""
-    <tr class="{classes}" data-id="{esc(rid)}" data-status="{esc(status)}" data-search="{esc(blob)}" data-prep="{'1' if prep else '0'}" data-priority="{'1' if pri else '0'}" data-closed="{'1' if closed else '0'}" data-score="{r.get('matchPercent', 0)}" data-salary="{salary_val}" data-posted="{esc(posted)}" data-added="{esc(added)}" data-company="{company_key}" data-title="{title_key}">
-      <td class="c-score">{r.get('matchPercent', 0)}</td>
+    <tr class="{classes}" data-id="{esc(rid)}" data-status="{esc(status)}" data-search="{esc(blob)}" data-prep="{'1' if prep else '0'}" data-priority="{'1' if pri else '0'}" data-closed="{'1' if closed else '0'}" data-score="{_score(r)}" data-salary="{salary_val}" data-posted="{esc(posted)}" data-added="{esc(added)}" data-company="{company_key}" data-title="{title_key}">
+      <td class="c-score">{_score(r)}</td>
       <td class="c-title">{closed_tag}{rescued_tag}{pri_dot}{esc(r.get('title'))}</td>
       <td class="c-company">{esc(r.get('company'))}</td>
       <td class="c-salary">{esc(salary_str(r))}</td>
@@ -441,7 +446,7 @@ def render_table_html(jobs, state, run_date=None):
     active = [r for r in roles_sorted
               if (decisions.get(r["id"], {}).get("status") or "new").lower() not in (APPLIED_STATUSES | {"hidden"})
               and not r.get("closed")]
-    top_match = max((r.get("matchPercent", 0) for r in active), default=0)
+    top_match = max((_score(r) for r in active), default=0)
 
     rows = "".join(_row(r, decisions.get(r["id"], {})) for r in roles_sorted)
 
