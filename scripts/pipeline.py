@@ -1584,27 +1584,68 @@ def reject_record(role, reason, started_at):
         "postedDate": role.get("postedDate"),
         "reason": key.strip(),
         "detail": detail.strip() or None,
+        # Popped (never written to the JSONL line) by write_rejects_log, which
+        # uses it to skip postings already logged unchanged (RC1-840).
+        "contentHash": role_content_hash(role),
     }
 
 
 def write_rejects_log(rejects, keep_days=REJECTS_KEEP_DAYS):
-    """Append every rejected posting to data/logs/rejects-YYYY-MM-DD.jsonl.
+    """Append rejected postings to data/logs/rejects-YYYY-MM-DD.jsonl, once each.
 
     Counters in search-log.json say how many postings each rule rejected; they
     can't say which ones, so "why didn't role X show up?" had no answer outside
     the title-rescue queue's slice. Append (not "w") so a
     second run the same day adds to the day's file instead of replacing it — the
-    history the title-rescue queue deliberately doesn't keep. Best-effort: a log
-    that can't be written must never fail the run that produced it."""
+    history the title-rescue queue deliberately doesn't keep.
+
+    A posting that re-arrives unchanged (same url, contentHash and reason bucket)
+    is NOT re-logged while its first line is still inside the keep_days window —
+    the same board is re-fetched every run, and re-logging the same rejections
+    was most of the log's growth (RC1-840). The seen-rejects.json index tracks
+    what's on disk; once the old line's file ages out (or the posting changes,
+    or the rule that fired changes) the posting logs again, so every current
+    rejection stays explainable from the kept files. Best-effort: a log that
+    can't be written must never fail the run that produced it."""
     if not rejects:
         return
     logs = DATA / "logs"
     path = logs / f"{REJECTS_PREFIX}{TODAY}.jsonl"
+    index_path = logs / "seen-rejects.json"
     try:
         logs.mkdir(parents=True, exist_ok=True)
-        with open(path, "a") as f:
-            for r in rejects:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        try:
+            index = load_json(index_path, {})
+        except ValueError:          # corrupt index: rebuild rather than fail the run
+            index = {}
+        today = datetime.date.fromisoformat(TODAY)
+        relog_before = (today - datetime.timedelta(days=keep_days - 1)).isoformat()
+        drop_before = (today - datetime.timedelta(days=keep_days)).isoformat()
+        fresh, skipped = [], 0
+        for r in rejects:
+            chash = r.pop("contentHash", None)
+            url = r.get("url")
+            if not url or chash is None:
+                fresh.append(r)
+                continue
+            seen = index.get(url)
+            if (seen and seen.get("hash") == chash and seen.get("reason") == r.get("reason")
+                    and seen.get("lastLogged", "") >= relog_before):
+                seen["lastSeen"] = TODAY
+                skipped += 1
+                continue
+            index[url] = {"hash": chash, "reason": r.get("reason"),
+                          "firstSeen": (seen or {}).get("firstSeen") or TODAY,
+                          "lastLogged": TODAY, "lastSeen": TODAY}
+            fresh.append(r)
+        if fresh:
+            with open(path, "a") as f:
+                for r in fresh:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        # postings not seen for keep_days are off the boards; let them re-log if back
+        index = {u: v for u, v in index.items() if v.get("lastSeen", "") >= drop_before}
+        with open(index_path, "w") as f:
+            json.dump(index, f, ensure_ascii=False)
     except OSError as e:
         print(f"  rejects-log warning: could not write {path.name}: {e}")
         return
@@ -1614,7 +1655,8 @@ def write_rejects_log(rejects, keep_days=REJECTS_KEEP_DAYS):
             old.unlink()
         except OSError:
             pass
-    print(f"Rejects log: {len(rejects)} rejected posting(s) -> data/logs/{path.name}")
+    print(f"Rejects log: {len(fresh)} rejected posting(s) -> data/logs/{path.name}"
+          + (f"; {skipped} unchanged (already logged)" if skipped else ""))
 
 
 # ------------------------------------------------- post-enrichment re-checking

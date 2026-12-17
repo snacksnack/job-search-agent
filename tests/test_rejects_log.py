@@ -66,11 +66,44 @@ class WriteRejectsLogTests(unittest.TestCase):
     def _path(self):
         return pipeline.DATA / "logs" / f"rejects-{pipeline.TODAY}.jsonl"
 
-    def test_second_run_same_day_appends_rather_than_clobbers(self):
+    def test_unchanged_posting_is_logged_once_across_runs(self):
+        # RC1-840: the first line already explains this rejection; an identical
+        # re-arrival inside the retention window adds nothing.
         _quiet(pipeline.write_rejects_log, [pipeline.reject_record(_role(), "skipEmployer", "run-1")])
         _quiet(pipeline.write_rejects_log, [pipeline.reject_record(_role(), "skipEmployer", "run-2")])
         lines = [json.loads(x) for x in self._path().read_text().splitlines()]
-        self.assertEqual(len(lines), 2)
+        self.assertEqual([x["run"] for x in lines], ["run-1"])
+
+    def test_changed_posting_logs_again(self):
+        _quiet(pipeline.write_rejects_log, [pipeline.reject_record(_role(), "skipEmployer", "run-1")])
+        changed = _role(title="Account Executive II")        # content hash moves
+        _quiet(pipeline.write_rejects_log, [pipeline.reject_record(changed, "skipEmployer", "run-2")])
+        lines = [json.loads(x) for x in self._path().read_text().splitlines()]
+        self.assertEqual([x["run"] for x in lines], ["run-1", "run-2"])
+
+    def test_different_rule_logs_again(self):
+        _quiet(pipeline.write_rejects_log, [pipeline.reject_record(_role(), "skipEmployer", "run-1")])
+        _quiet(pipeline.write_rejects_log,
+               [pipeline.reject_record(_role(), "titleMismatch: Sales (non-technical)", "run-2")])
+        lines = [json.loads(x) for x in self._path().read_text().splitlines()]
+        self.assertEqual([x["reason"] for x in lines], ["skipEmployer", "titleMismatch"])
+
+    def test_lines_do_not_carry_the_content_hash(self):
+        _quiet(pipeline.write_rejects_log, [pipeline.reject_record(_role(), "skipEmployer", "run")])
+        line = json.loads(self._path().read_text().splitlines()[0])
+        self.assertNotIn("contentHash", line)
+
+    def test_posting_relogs_once_its_old_line_ages_out(self):
+        _quiet(pipeline.write_rejects_log, [pipeline.reject_record(_role(), "skipEmployer", "run-1")])
+        index_path = pipeline.DATA / "logs" / "seen-rejects.json"
+        index = json.loads(index_path.read_text())
+        old = (datetime.date.fromisoformat(pipeline.TODAY)
+               - datetime.timedelta(days=pipeline.REJECTS_KEEP_DAYS)).isoformat()
+        for entry in index.values():
+            entry["lastLogged"] = old                        # its file has been pruned
+        index_path.write_text(json.dumps(index))
+        _quiet(pipeline.write_rejects_log, [pipeline.reject_record(_role(), "skipEmployer", "run-2")])
+        lines = [json.loads(x) for x in self._path().read_text().splitlines()]
         self.assertEqual([x["run"] for x in lines], ["run-1", "run-2"])
 
     def test_empty_rejects_writes_no_file(self):
