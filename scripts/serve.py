@@ -74,6 +74,38 @@ QUEUE_PATH = DATA / "queue" / "cover-letters.json"          # cover-letter reque
 QUEUE_PREP_PATH = DATA / "queue" / "interview-prep.json"   # interview-prep requests
 
 
+class _JsonCache:
+    """Parsed-JSON cache keyed on (path, mtime): parsing the multi-MB jobs.json
+    dominated every page load (RC1-838). Read-only consumers only; writers keep
+    loading fresh, and their atomic write bumps the mtime, which invalidates the
+    cache on the next read. Rendering stays live, so asset edits still show on
+    refresh. path_fn is called per get() so tests that repoint the module-level
+    *_PATH globals keep working."""
+
+    def __init__(self, path_fn, default):
+        self._path_fn = path_fn
+        self._default = default
+        self._lock = threading.Lock()
+        self._key = None
+        self._value = None
+
+    def get(self):
+        path = Path(self._path_fn())
+        try:
+            key = (str(path), path.stat().st_mtime_ns)
+        except OSError:
+            return self._default
+        with self._lock:
+            if key != self._key:
+                self._value = load_json(path, self._default)
+                self._key = key
+            return self._value
+
+
+JOBS_CACHE = _JsonCache(lambda: JOBS_PATH, {"roles": []})
+STATE_CACHE = _JsonCache(lambda: STATE_PATH, {"jobs": {}})
+
+
 def now_iso():
     return datetime.datetime.now().isoformat(timespec="seconds")
 
@@ -118,7 +150,7 @@ def reset_state():
 def _enqueue(role_id, queue_path):
     """Append a role to a request queue (cover letter or interview prep), dedup while
     pending. Returns the number of still-pending requests in that queue."""
-    jobs = load_json(JOBS_PATH, {"roles": []})
+    jobs = JOBS_CACHE.get()        # read-only lookup; the queue write is elsewhere
     role = next((r for r in jobs.get("roles", []) if r.get("id") == role_id), None)
     if role is None:
         raise KeyError(f"unknown role id: {role_id}")
@@ -175,13 +207,9 @@ class Handler(BaseHTTPRequestHandler):
         # the path only.
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
-            jobs = load_json(JOBS_PATH, {"roles": []})
-            state = load_json(STATE_PATH, {"jobs": {}})
-            self._send(200, render_html(jobs, state), ctype="text/html")
+            self._send(200, render_html(JOBS_CACHE.get(), STATE_CACHE.get()), ctype="text/html")
         elif path == "/table":
-            jobs = load_json(JOBS_PATH, {"roles": []})
-            state = load_json(STATE_PATH, {"jobs": {}})
-            self._send(200, render_table_html(jobs, state), ctype="text/html")
+            self._send(200, render_table_html(JOBS_CACHE.get(), STATE_CACHE.get()), ctype="text/html")
         elif path.startswith("/prep/"):
             role_id = unquote(path[len("/prep/"):]).strip("/")
             code, page = render_prep_page(role_id)
@@ -189,7 +217,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/favicon.ico":
             self._send(204, b"", ctype="image/x-icon")
         elif path == "/api/state":
-            self._send(200, load_json(STATE_PATH, {"jobs": {}}))
+            self._send(200, STATE_CACHE.get())
         else:
             self._send(404, {"error": "not found"})
         _restart_if_stale(self.server)
