@@ -206,6 +206,15 @@ def _snapshot_bytes(path):
     return Path(path).read_bytes()
 
 
+def write_jobs(jobs):
+    """Single write path for jobs.json. Compact separators, not indent=2: the
+    file is machine-read (board server, skill_match, web_enrich) and the
+    pretty-printed 20 MB cost every one of those loads (RC1-842)."""
+    jobs.setdefault("meta", {})["totalRoles"] = len(jobs.get("roles", []))
+    with open(DATA / "jobs.json", "w") as f:
+        json.dump(jobs, f, ensure_ascii=False, separators=(",", ":"))
+
+
 def backup_sources(keep=20):
     """Snapshot the source-of-truth files BEFORE any mutation so a bad run, a
     corrupt write, or an external delete (e.g. `git clean`) can't lose your data.
@@ -911,6 +920,45 @@ def _ic_target_titles(profile):
     return [x for x in (_title_text(e) for e in every) if x]
 
 
+_TITLE_PREP_CACHE = {}
+
+
+def _title_prep(profile):
+    """The profile's title lists normalized, and the ceiling/IC patterns compiled,
+    once per distinct profile content instead of once per candidate —
+    title_decision runs tens of thousands of times per sweep and re-deriving
+    these dominated its cost (RC1-842). Keyed on the lists' contents, so an
+    in-place profile edit (tests, tuning before --refilter) takes effect on the
+    next call."""
+    m = profile.get("matching", {})
+    prefs = profile.get("preferences", {})
+    key = repr((m.get("skipTitleRules"), m.get("alwaysIncludeTitles"),
+                m.get("secondaryIncludeTitles"), m.get("leadershipOverrideTitles"),
+                prefs.get("targetTitles")))
+    prep = _TITLE_PREP_CACHE.get(key)
+    if prep is None:
+        ceiling = sorted((_title_text(c) for c in _ceiling_titles(profile)),
+                         key=len, reverse=True)
+        prep = {
+            "ceiling": [(term, re.compile(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])"))
+                        for term in ceiling],
+            "ic": [re.compile(r"(?<![a-z])" + re.escape(x) + r"(?![a-z])")
+                   for x in _ic_target_titles(profile)],
+            "leadership": [_title_text(lo) for lo in m.get("leadershipOverrideTitles", [])],
+            "always": [_title_text(a) for a in m.get("alwaysIncludeTitles", [])],
+            "secondary": [_title_text(s)
+                          for s in m.get("secondaryIncludeTitles", {}).get("titles", [])],
+            "skip": [(rule.get("category"), [_title_text(st) for st in rule.get("titles", [])])
+                     for rule in m.get("skipTitleRules", [])],
+            "targets": [_title_text(x) for x in prefs.get("targetTitles", [])],
+            "kw": [_title_text(k) for k in TITLE_KW],
+        }
+        if len(_TITLE_PREP_CACHE) >= 8:       # a run uses one profile; stay tiny
+            _TITLE_PREP_CACHE.clear()
+        _TITLE_PREP_CACHE[key] = prep
+    return prep
+
+
 def _seniority_ceiling_hit(t, profile):
     """A people-leadership rank in `t`, matched as a WHOLE WORD, or None.
 
@@ -938,17 +986,13 @@ def _seniority_ceiling_hit(t, profile):
     time this runs. The target title must match as a whole word, which is what
     separates "Strategic Solutions Engineering Director" (a real director seat --
     "engineering" is not the word "engineer") from the bank titles above."""
-    ceiling = sorted((_title_text(c) for c in _ceiling_titles(profile)), key=len, reverse=True)
-    if not ceiling:
-        return None
-    ic = _ic_target_titles(profile)
-    for term in ceiling:
-        for m in re.finditer(r"(?<![a-z])" + re.escape(term) + r"(?![a-z])", t):
+    prep = _title_prep(profile)
+    for term, pat in prep["ceiling"]:
+        for m in pat.finditer(t):
             if term == "chief" and t[m.end():].lstrip(" ,-").startswith("of staff"):
                 continue
             head, tail = t[:m.start()], t[m.end():]
-            if not tail.strip(" ,.-()") and any(
-                    re.search(r"(?<![a-z])" + re.escape(x) + r"(?![a-z])", head) for x in ic):
+            if not tail.strip(" ,.-()") and any(p.search(head) for p in prep["ic"]):
                 continue          # rank trails an IC title: a band, not an office
             return term
     return None
@@ -956,7 +1000,7 @@ def _seniority_ceiling_hit(t, profile):
 
 def title_decision(title, profile):
     t = _title_text(title)
-    matching = profile.get("matching", {})
+    prep = _title_prep(profile)
     hit = _seniority_ceiling_hit(t, profile)
     if hit:
         return False, "titleMismatch: Seniority too high (people-leadership)"
@@ -965,24 +1009,21 @@ def title_decision(title, profile):
     # after always-include (whose seniority tier also starts at Director), so
     # Manager-of-team titles need this pre-check. A bare "Manager" term can't
     # go in skip rules — the core IC targets are Manager titles (TPM etc.).
-    for lo in matching.get("leadershipOverrideTitles", []):
-        if _leadership_title_hit(_title_text(lo), t):
+    for lo in prep["leadership"]:
+        if _leadership_title_hit(lo, t):
             return False, "titleMismatch: Seniority too high (people-leadership)"
-    if any(_title_text(a) in t for a in matching.get("alwaysIncludeTitles", [])):
+    if any(a in t for a in prep["always"]):
         return True, None
     # Explicit secondary includes beat category skips, same as always-includes —
     # otherwise "Technical Account Manager" dies on the Sales rule's "Account
     # Manager" substring even when listed as an adjacent include. They still
     # rank lower via scoring (required=60).
-    secondary = [_title_text(s) for s in matching.get("secondaryIncludeTitles", {}).get("titles", [])]
-    if any(s in t for s in secondary):
+    if any(s in t for s in prep["secondary"]):
         return True, None
-    for rule in matching.get("skipTitleRules", []):
-        for st in rule.get("titles", []):
-            if _title_text(st) in t:
-                return False, f"titleMismatch: {rule.get('category')}"
-    targets = [_title_text(x) for x in profile.get("preferences", {}).get("targetTitles", [])]
-    if any(tt in t for tt in targets) or any(_title_text(k) in t for k in TITLE_KW):
+    for category, skip_titles in prep["skip"]:
+        if any(st in t for st in skip_titles):
+            return False, f"titleMismatch: {category}"
+    if any(tt in t for tt in prep["targets"]) or any(k in t for k in prep["kw"]):
         return True, None
     return False, "titleMismatch: no target-title signal"
 
@@ -1742,6 +1783,12 @@ def description_recheck(role, profile, decided):
     return None if ok else reason
 
 
+# A closed role the user never acted on keeps its full JD on the board file
+# forever; after this many days it moves to archive.json (RC1-842). Decided
+# roles are never archived here, and the archive keeps the cached assessment.
+ARCHIVE_CLOSED_AFTER_DAYS = 60
+
+
 def archive_evicted(jobs, evicted, started):
     """Move roles off the board into archive.json and the day's rejects log.
 
@@ -1761,7 +1808,7 @@ def archive_evicted(jobs, evicted, started):
     archive.setdefault("meta", {})
     archive["meta"].update(lastArchive=started, count=len(archive["roles"]))
     with open(DATA / "archive.json", "w") as f:
-        json.dump(archive, f, indent=2, ensure_ascii=False)
+        json.dump(archive, f, ensure_ascii=False, separators=(",", ":"))
     write_rejects_log([reject_record(r, reason, started) for r, reason in evicted])
 
 
@@ -2144,8 +2191,7 @@ def reenrich(dry_run=False, min_gain=200):
     if updated or unchanged:
         roles = jobs.get("roles", [])
         jobs.setdefault("meta", {})["totalRoles"] = len(roles)
-        with open(DATA / "jobs.json", "w") as f:
-            json.dump(jobs, f, indent=2, ensure_ascii=False)
+        write_jobs(jobs)
         print(f"Wrote data/jobs.json ({len(roles)} roles).")
     return 0
 
@@ -2319,8 +2365,7 @@ def resolve_ats(dry_run=False, allow_guess=True, limit=None, min_gain=200):
         return 0
     if resolved or unresolved:
         jobs.setdefault("meta", {})["totalRoles"] = len(roles)
-        with open(DATA / "jobs.json", "w") as f:
-            json.dump(jobs, f, indent=2, ensure_ascii=False)
+        write_jobs(jobs)
         print(f"Wrote data/jobs.json ({len(roles)} roles).")
     return 0
 
@@ -2421,8 +2466,7 @@ def verify_open(dry_run=False, stale_days=VERIFY_STALE_DAYS, board_limit=VERIFY_
         return 0
     if closed or reopened:
         jobs.setdefault("meta", {})["lastVerifyOpen"] = TODAY
-        with open(DATA / "jobs.json", "w") as f:
-            json.dump(jobs, f, indent=2, ensure_ascii=False)
+        write_jobs(jobs)
         print(f"  wrote jobs.json ({len(roles)} roles).")
     return 0
 
@@ -2499,10 +2543,9 @@ def refilter(dry_run=False):
     jobs["roles"] = kept
     jobs.setdefault("meta", {})
     jobs["meta"]["lastRefilter"] = started
-    with open(DATA / "jobs.json", "w") as f:
-        json.dump(jobs, f, indent=2, ensure_ascii=False)
+    write_jobs(jobs)
     with open(DATA / "archive.json", "w") as f:
-        json.dump(archive, f, indent=2, ensure_ascii=False)
+        json.dump(archive, f, ensure_ascii=False, separators=(",", ":"))
     write_rejects_log(rejects)
     print(f"  wrote jobs.json ({len(kept)}) + archive.json ({len(archive['roles'])} total).")
     return 0
@@ -2553,8 +2596,7 @@ def rescore(dry_run=False):
     started = datetime.datetime.now().isoformat(timespec="seconds")
     jobs["roles"] = roles
     jobs.setdefault("meta", {})["lastRescore"] = started
-    with open(DATA / "jobs.json", "w") as f:
-        json.dump(jobs, f, indent=2, ensure_ascii=False)
+    write_jobs(jobs)
     print(f"  wrote jobs.json ({len(roles)}).")
     return 0
 
@@ -2771,10 +2813,24 @@ def run(dry_run=False, max_age_days=1):
     jobs["roles"] = existing + new_roles
     if date_warnings:
         log["foundDateWarnings"] = date_warnings
+
+    archive_cutoff = (datetime.date.today()
+                      - datetime.timedelta(days=ARCHIVE_CLOSED_AFTER_DAYS)).isoformat()
+    decided_all = decided_ids(state)
+    long_closed = [
+        (r, f"archivedClosed: closed {r.get('closedDate')}, undecided after "
+            f"{ARCHIVE_CLOSED_AFTER_DAYS} days")
+        for r in jobs["roles"]
+        if r.get("closed") and (r.get("closedDate") or TODAY) <= archive_cutoff
+        and r.get("id") not in decided_all
+    ]
+    if long_closed:
+        archive_evicted(jobs, long_closed, log["startedAt"])
+        print(f"Archived {len(long_closed)} long-closed undecided role(s) -> data/archive.json.")
+
     jobs.setdefault("meta", {})["lastRun"] = TODAY
     jobs["meta"]["totalRoles"] = len(jobs["roles"])
-    with open(DATA / "jobs.json", "w") as f:
-        json.dump(jobs, f, indent=2, ensure_ascii=False)
+    write_jobs(jobs)
 
     append_run_log(sl, log)
 
