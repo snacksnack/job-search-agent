@@ -143,7 +143,7 @@ class ClosedMaintenanceSkipTests(unittest.TestCase):
     def test_reenrich_skips_closed(self):
         called = []
         orig = pipeline.enrich_from_ats
-        pipeline.enrich_from_ats = lambda url: called.append(url)
+        pipeline.enrich_from_ats = lambda url, **kw: called.append(url)
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 pipeline.reenrich(dry_run=True)

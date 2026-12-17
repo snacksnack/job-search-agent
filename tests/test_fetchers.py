@@ -226,7 +226,7 @@ class LazyReenrichFillTests(unittest.TestCase):
             "foundDate": pipeline.TODAY, "fullDescription": "",   # list-only: no JD yet
         }], "meta": {}}
         pipeline.DATA = write_data_dir(self._tmp.name, jobs=jobs)
-        pipeline.enrich_from_ats = lambda url: {
+        pipeline.enrich_from_ats = lambda url, **kw: {
             "title": "Solutions Engineer", "location": "New York, NY", "url": url,
             "description": "Deploy with customers. Python, APIs.",  # short, < min_gain
             "postedDate": pipeline.TODAY, "salaryMin": None, "salaryMax": None,
