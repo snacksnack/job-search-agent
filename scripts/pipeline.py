@@ -1473,11 +1473,12 @@ def _failure_streaks(prev_runs):
     return streaks
 
 
-def report_source_health(log):
+def report_source_health(log, prev_runs=None):
     """Summarize fetch outcomes (watchlist boards + aggregator feeds), annotate
     failures with their consecutive-failure streak (this run included), and print
     FAILED/EMPTY lines so a dead slug or feed is visible the same day instead of
-    masquerading as an empty board."""
+    masquerading as an empty board. prev_runs: the already-loaded search-log runs,
+    so run() doesn't load the file twice (RC1-839)."""
     sweep = [s for s in log["sources"] if _source_key(s)]
     if not sweep:
         return
@@ -1491,7 +1492,9 @@ def report_source_health(log):
     print(f"Source health: {ok_n} ok, {len(empty)} empty, {len(failed)} failed"
           f"{skip_note} (of {len(sweep)} sources).")
     if failed:
-        prior = _failure_streaks(load_json(DATA / "search-log.json", {}).get("runs", []))
+        if prev_runs is None:
+            prev_runs = load_json(DATA / "search-log.json", {}).get("runs", [])
+        prior = _failure_streaks(prev_runs)
         for s in failed:
             s["failStreak"] = prior.get(_source_key(s), 0) + 1
             hint = "check slug" if "watchlist" in s else "check the feed endpoint"
@@ -1511,6 +1514,28 @@ def report_source_health(log):
                   f"0 postings (board empty — may be legit)")
     for s in skipped:
         print(f"  SKIPPED       {_source_key(s)}: {s.get('error', 'credentials not set')}")
+
+
+SEARCH_LOG_KEEP_RUNS = 90
+
+
+def append_run_log(sl, log):
+    """Append this run to the already-loaded search log and write it, keeping only
+    the newest SEARCH_LOG_KEEP_RUNS runs in the file the pipeline rewrites every
+    run. Older runs spill, append-only, to data/logs/search-log-archive.jsonl so
+    no history is lost (RC1-839)."""
+    runs = sl.setdefault("runs", [])
+    runs.append(log)
+    overflow = len(runs) - SEARCH_LOG_KEEP_RUNS
+    if overflow > 0:
+        arch = DATA / "logs" / "search-log-archive.jsonl"
+        arch.parent.mkdir(parents=True, exist_ok=True)
+        with open(arch, "a") as f:
+            for old in runs[:overflow]:
+                f.write(json.dumps(old, ensure_ascii=False) + "\n")
+        del runs[:overflow]
+    with open(DATA / "search-log.json", "w") as f:
+        json.dump(sl, f, indent=2, ensure_ascii=False)
 
 
 # -------------------------------------------------------------- manual checks
@@ -2525,7 +2550,8 @@ def run(dry_run=False, max_age_days=1):
     cutoff = (datetime.date.today() - datetime.timedelta(days=max_age_days)).isoformat()
 
     candidates, live_boards = gather_candidates(search, log)
-    report_source_health(log)
+    sl = load_json(DATA / "search-log.json", {"schemaVersion": 1, "runs": []})
+    report_source_health(log, prev_runs=sl.get("runs", []))
     mark_closed_listings(existing, live_boards, log)
     manual_check_reminders(search, log, dry_run=dry_run)
     reviewed = len(candidates)
@@ -2708,10 +2734,7 @@ def run(dry_run=False, max_age_days=1):
     with open(DATA / "jobs.json", "w") as f:
         json.dump(jobs, f, indent=2, ensure_ascii=False)
 
-    sl = load_json(DATA / "search-log.json", {"schemaVersion": 1, "runs": []})
-    sl.setdefault("runs", []).append(log)
-    with open(DATA / "search-log.json", "w") as f:
-        json.dump(sl, f, indent=2, ensure_ascii=False)
+    append_run_log(sl, log)
 
     print(f"Wrote {len(new_roles)} new roles to data/jobs.json ({len(jobs['roles'])} total).")
     return 0
