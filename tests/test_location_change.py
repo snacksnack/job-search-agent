@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 import _fixtures  # noqa: F401
-from _fixtures import write_data_dir
+from _fixtures import make_profile, write_data_dir
 import pipeline
 
 
@@ -109,6 +109,52 @@ class LocationChangeTests(unittest.TestCase):
         board, archived = self._run(role=_role(userSaved=True), payload=payload)
         self.assertEqual(len(board), 1)
         self.assertEqual(archived, [])
+
+    def test_archived_role_is_not_readmitted_by_the_sweep(self):
+        # RC1-843: refilter archived the role on its enriched content; the
+        # posting is still live and the fresh payload is thinner. The sweep must
+        # not wave it back onto the board.
+        archived = _role(location="Tokyo", archivedReason="locationNonUS: outside US remote scope",
+                         archivedDate=pipeline.TODAY)
+        payload = _gh_payload("Senior Technical Program Manager",
+                              "https://job-boards.greenhouse.io/acme/jobs/9",
+                              "Remote - US")   # thin fresh copy WOULD pass the cascade
+        jobs = {"schemaVersion": 2, "roles": [], "meta": {}}
+        pipeline.DATA = write_data_dir(self._tmp.name, jobs=jobs, search=self.search)
+        (pipeline.DATA / "archive.json").write_text(json.dumps(
+            {"schemaVersion": 1, "roles": [archived], "meta": {}}))
+        pipeline.http_get_json = lambda url, **kw: payload
+        with contextlib.redirect_stdout(io.StringIO()):
+            pipeline.run(dry_run=False, max_age_days=365)
+        board = json.loads((pipeline.DATA / "jobs.json").read_text())["roles"]
+        self.assertEqual(board, [])
+        rejects = (pipeline.DATA / "logs" / f"rejects-{pipeline.TODAY}.jsonl").read_text()
+        self.assertIn("archivedDuplicate", rejects)
+        self.assertIn("locationNonUS", rejects)   # the detail names the old reason
+
+    def test_user_save_overrides_the_archive(self):
+        # The user deliberately saving an archived role is a decision, like the
+        # cascade override trusted sources already get.
+        profile = make_profile()
+        profile.setdefault("matching", {})["trustedSources"] = ["linkedinSaved"]
+        archived = _role(location="Tokyo", archivedReason="locationNonUS: outside US remote scope")
+        jobs = {"schemaVersion": 2, "roles": [], "meta": {}}
+        pipeline.DATA = write_data_dir(self._tmp.name, jobs=jobs, profile=profile,
+                                       search={"schemaVersion": 2, "searches": [],
+                                               "watchlist": []})
+        (pipeline.DATA / "archive.json").write_text(json.dumps(
+            {"schemaVersion": 1, "roles": [archived], "meta": {}}))
+        inbox = pipeline.DATA / "inbox"
+        inbox.mkdir(exist_ok=True)
+        (inbox / "linkedin-test.json").write_text(json.dumps([{
+            "title": "Senior Technical Program Manager", "company": "Acme",
+            "url": "https://job-boards.greenhouse.io/acme/jobs/9",
+            "location": "New York, NY", "source": "linkedinSaved"}]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            pipeline.run(dry_run=False, max_age_days=365)
+        board = json.loads((pipeline.DATA / "jobs.json").read_text())["roles"]
+        self.assertEqual(len(board), 1)
+        self.assertTrue(board[0].get("userSaved"))
 
     def test_domestic_location_change_is_kept_and_rescored(self):
         payload = _gh_payload("Senior Technical Program Manager",

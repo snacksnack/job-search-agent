@@ -2766,6 +2766,24 @@ def run(dry_run=False, max_age_days=1, swept=None):
     # LinkedIn saves). Dedup and decisions still apply; the filter cascade does not.
     trusted_sources = set((profile.get("matching") or {}).get("trustedSources", []))
 
+    # RC1-843: archived roles must stay archived. refilter() prunes a stored role
+    # on its ENRICHED content (merged location, parsed salary, full JD), but its
+    # posting is usually still live, and the next sweep's payload is thinner --
+    # no arrangement notes, no salary, a shorter JD -- so the same cascade that
+    # archived it waves the fresh copy through, and 89 pruned roles bounced back
+    # onto the board within hours of the first refilter. A candidate whose id or
+    # url is in the archive is skipped; a trusted-source find (the user's own
+    # save) still overrides, the same way it overrides the cascade.
+    _archive_roles = load_json(DATA / "archive.json", {"roles": []}).get("roles", [])
+    archived_reason_by_key = {}
+    for _a in _archive_roles:
+        _reason = _a.get("archivedReason") or "archived"
+        if _a.get("id"):
+            archived_reason_by_key.setdefault(_a["id"], _reason)
+        _au = (_a.get("url") or "").rstrip("/")
+        if _au:
+            archived_reason_by_key.setdefault(_au, _reason)
+
     for raw, source in candidates:
         role = normalize(raw, source)
         if raw.get("foundDate") and raw["foundDate"] != TODAY:
@@ -2858,6 +2876,18 @@ def run(dry_run=False, max_age_days=1, swept=None):
         trusted = role.get("source") in trusted_sources
         if trusted:
             role["userSaved"] = True
+
+        # RC1-843: previously archived and still posted -> stays archived.
+        if not trusted:
+            akey = role["id"] if role["id"] in archived_reason_by_key else (
+                ukey if ukey in archived_reason_by_key else None)
+            if akey:
+                skip_breakdown["archivedDuplicate"] = skip_breakdown.get("archivedDuplicate", 0) + 1
+                rejects.append(reject_record(
+                    role, f"archivedDuplicate: previously archived "
+                          f"({archived_reason_by_key[akey]}), posting still live",
+                    log["startedAt"]))
+                continue
 
         # age filter (only when we actually know the posting date)
         if not trusted and role.get("postedDate") and role["postedDate"] < cutoff:
