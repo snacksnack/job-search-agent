@@ -106,7 +106,7 @@ class ReenrichTests(unittest.TestCase):
         pipeline.DATA = write_data_dir(self._tmp.name, jobs=jobs)
 
         long_desc = "Drive cross-functional delivery across engineering teams. " * 20
-        pipeline.enrich_from_ats = lambda url: {
+        pipeline.enrich_from_ats = lambda url, **kw: {
             "title": "Senior Technical Program Manager", "location": "Remote - US",
             "url": url, "description": long_desc, "postedDate": pipeline.TODAY,
             "salaryMin": 180000, "salaryMax": 220000,
@@ -133,6 +133,53 @@ class ReenrichTests(unittest.TestCase):
         before = (pipeline.DATA / "jobs.json").read_text()
         _quiet(pipeline.reenrich,dry_run=True)
         self.assertEqual((pipeline.DATA / "jobs.json").read_text(), before)
+
+
+class ReenrichBoardCacheTests(unittest.TestCase):
+    """Roles sharing a board cost one board fetch per run, not one per role (RC1-835)."""
+
+    def setUp(self):
+        self._orig_data = pipeline.DATA
+        self._orig_fetch = pipeline.fetch_greenhouse
+        self._tmp = tempfile.TemporaryDirectory()
+        long_desc = "Drive cross-functional delivery across engineering teams. " * 20
+        self._postings = [{
+            "title": "Senior Technical Program Manager", "location": "Remote - US",
+            "url": f"https://job-boards.greenhouse.io/acme/jobs/{jid}",
+            "description": long_desc, "postedDate": pipeline.TODAY,
+            "salaryMin": 180000, "salaryMax": 220000,
+        } for jid in (9, 10)]
+        jobs = {"schemaVersion": 2, "roles": [{
+            "id": f"acme-{jid}", "company": "Acme",
+            "title": "Senior Technical Program Manager",
+            "url": f"https://job-boards.greenhouse.io/acme/jobs/{jid}",
+            "atsUrl": f"https://job-boards.greenhouse.io/acme/jobs/{jid}",
+            "sourceUrl": "", "location": "Remote - US", "matchPercent": 50,
+            "foundDate": pipeline.TODAY, "fullDescription": "thin snippet",
+        } for jid in (9, 10)], "meta": {}}
+        pipeline.DATA = write_data_dir(self._tmp.name, jobs=jobs)
+        self.fetches = []
+
+        def fake_fetch(slug):
+            self.fetches.append(slug)
+            return self._postings
+
+        pipeline.fetch_greenhouse = fake_fetch
+
+    def tearDown(self):
+        pipeline.DATA = self._orig_data
+        pipeline.fetch_greenhouse = self._orig_fetch
+        self._tmp.cleanup()
+
+    def test_shared_board_fetched_once(self):
+        _quiet(pipeline.reenrich, dry_run=True)
+        self.assertEqual(self.fetches, ["acme"])
+
+    def test_both_roles_still_enriched(self):
+        _quiet(pipeline.reenrich, dry_run=False)
+        roles = json.loads((pipeline.DATA / "jobs.json").read_text())["roles"]
+        for role in roles:
+            self.assertGreater(len(role["fullDescription"]), 300)
 
 
 class ResolveAtsTests(unittest.TestCase):

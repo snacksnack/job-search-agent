@@ -1866,8 +1866,25 @@ def merge_discovery(ex, inc, source):
     return changed
 
 
-def enrich_from_ats(url):
-    """Given an ATS posting URL, fetch the canonical record from the board API."""
+def _board_postings(ats, slug, fetcher, board_cache=None):
+    """All postings for one board, through the shared per-run cache when given.
+    A failed fetch caches [] so a flaky board is fetched once per run, not once
+    per role (RC1-835)."""
+    if board_cache is None:
+        return fetcher(slug)
+    key = (ats, slug)
+    if key not in board_cache:
+        try:
+            board_cache[key] = fetcher(slug)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
+            board_cache[key] = []
+    return board_cache[key]
+
+
+def enrich_from_ats(url, board_cache=None):
+    """Given an ATS posting URL, fetch the canonical record from the board API.
+    board_cache, a dict shared across calls, keeps a whole-board fetch from
+    repeating for every role on the same board (RC1-835)."""
     h = host_of(url)
     try:
         if "greenhouse.io" in h:
@@ -1875,7 +1892,7 @@ def enrich_from_ats(url):
             if not m:
                 return None
             slug, jid = m.group(1), m.group(2)
-            for r in fetch_greenhouse(slug):
+            for r in _board_postings("greenhouse", slug, fetch_greenhouse, board_cache):
                 if jid in (r.get("url") or ""):
                     return r
         elif "lever.co" in h:
@@ -1883,14 +1900,14 @@ def enrich_from_ats(url):
             if not m:
                 return None
             slug, jid = m.group(1), m.group(2)
-            for r in fetch_lever(slug):
+            for r in _board_postings("lever", slug, fetch_lever, board_cache):
                 if jid in (r.get("url") or ""):
                     return r
         elif "ashbyhq.com" in h:
             m = re.search(r"ashbyhq\.com/([^/]+)/", url)
             if not m:
                 return None
-            for r in fetch_ashby(m.group(1)):
+            for r in _board_postings("ashby", m.group(1), fetch_ashby, board_cache):
                 if url.rstrip("/").split("/")[-1] in (r.get("url") or ""):
                     return r
         elif "workable.com" in h:
@@ -1903,7 +1920,7 @@ def enrich_from_ats(url):
                 if not m:
                     return None
                 slug, code = m.group(1), m.group(2)
-            for r in fetch_workable(slug):
+            for r in _board_postings("workable", slug, fetch_workable, board_cache):
                 if code in (r.get("url") or ""):
                     return r
         elif "smartrecruiters.com" in h:
@@ -1924,7 +1941,7 @@ def enrich_from_ats(url):
             if not m:
                 return None
             slug, offer = m.group(1), m.group(2)
-            for r in fetch_recruitee(slug):
+            for r in _board_postings("recruitee", slug, fetch_recruitee, board_cache):
                 if (r.get("url") or "").rstrip("/").endswith("/" + offer):
                     return r
         elif "bamboohr.com" in h:
@@ -1962,6 +1979,7 @@ def reenrich(dry_run=False, min_gain=200):
     evicted = []
 
     updated = recleared = no_ats = not_found = unchanged = skipped_closed = 0
+    board_cache = {}                    # (ats, slug) -> postings, shared per run (RC1-835)
     for role in roles:
         if role.get("closed"):          # listing gone from the board; don't refetch
             skipped_closed += 1
@@ -1971,7 +1989,7 @@ def reenrich(dry_run=False, min_gain=200):
             no_ats += 1
             continue
         try:
-            enriched = enrich_from_ats(ats_url)
+            enriched = enrich_from_ats(ats_url, board_cache=board_cache)
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
             enriched = None
         if not enriched:
@@ -2021,7 +2039,7 @@ def reenrich(dry_run=False, min_gain=200):
 
     print(f"Re-enrich: {updated} updated, {unchanged} already-full, "
           f"{not_found} not found on ATS, {no_ats} have no ATS url, "
-          f"{skipped_closed} closed (skipped).")
+          f"{skipped_closed} closed (skipped); {len(board_cache)} board fetch(es).")
     if recleared:
         print(f"  Flagged {recleared} role(s) for re-assessment on the fuller JD.")
     for role, reason in evicted:

@@ -140,7 +140,7 @@ class ReenrichRecheckTests(unittest.TestCase):
     def _run(self, roles, jd, state=None, dry_run=False):
         pipeline.DATA = write_data_dir(
             self._tmp.name, jobs={"schemaVersion": 2, "roles": roles, "meta": {}}, state=state)
-        pipeline.enrich_from_ats = lambda url: {"description": jd}
+        pipeline.enrich_from_ats = lambda url, **kw: {"description": jd}
         with contextlib.redirect_stdout(io.StringIO()) as out:
             pipeline.reenrich(dry_run=dry_run)
         return out.getvalue()
