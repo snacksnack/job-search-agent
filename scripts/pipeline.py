@@ -2048,7 +2048,14 @@ def enrich_from_ats(url, board_cache=None):
     return None
 
 
-def reenrich(dry_run=False, min_gain=200):
+# ATSes the watchlist sweep fetches with FULL JDs inline (Greenhouse content=true,
+# Lever/Ashby/Workable description fields). A board just swept on one of these has
+# nothing left for reenrich to fetch. SmartRecruiters stays out: its sweep is
+# list-only and reenrich is what fills the JD.
+FULL_JD_SWEEP_ATS = ("greenhouse", "lever", "ashby", "workable")
+
+
+def reenrich(dry_run=False, min_gain=200, swept=None):
     """Re-fetch full job descriptions for existing roles that have a supported ATS
     URL, replacing thin/snippet descriptions with the canonical ATS text. Recomputes
     the deterministic score and, when a description materially changes, flags any
@@ -2063,7 +2070,13 @@ def reenrich(dry_run=False, min_gain=200):
     SmartRecruiters this is the step that fills the full JD the watchlist sweep
     intentionally skips. LinkedIn/source-only roles can't be enriched this way and
     are left untouched. Network-bound: run on a machine with access to the ATS APIs
-    (not the sandbox)."""
+    (not the sandbox).
+
+    swept: (ats, slug) boards the sweep just fetched successfully (RC1-836). A
+    role on one of those boards was refreshed by apply_content_change moments
+    ago (or closed by the diff), so its full-JD board is not fetched again;
+    SmartRecruiters/Gem/BambooHR roles are never skipped this way, because their
+    sweep rows are list-only."""
     profile = load_json(DATA / "profile.json", {})
     jobs = load_json(DATA / "jobs.json", {"schemaVersion": 2, "roles": [], "meta": {}})
     roles = jobs.get("roles", [])
@@ -2072,6 +2085,7 @@ def reenrich(dry_run=False, min_gain=200):
     evicted = []
 
     updated = recleared = no_ats = not_found = unchanged = skipped_closed = 0
+    freshly_swept = 0
     board_cache = {}                    # (ats, slug) -> postings, shared per run (RC1-835)
     for role in roles:
         if role.get("closed"):          # listing gone from the board; don't refetch
@@ -2081,6 +2095,12 @@ def reenrich(dry_run=False, min_gain=200):
         if not any(h in host_of(ats_url) for h in ENRICHABLE_HOSTS):
             no_ats += 1
             continue
+        if swept:
+            parsed = _parse_ats_url(ats_url)
+            if (parsed and parsed[0] in FULL_JD_SWEEP_ATS
+                    and (parsed[0], parsed[1].lower()) in swept):
+                freshly_swept += 1
+                continue
         try:
             enriched = enrich_from_ats(ats_url, board_cache=board_cache)
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
@@ -2132,7 +2152,9 @@ def reenrich(dry_run=False, min_gain=200):
 
     print(f"Re-enrich: {updated} updated, {unchanged} already-full, "
           f"{not_found} not found on ATS, {no_ats} have no ATS url, "
-          f"{skipped_closed} closed (skipped); {len(board_cache)} board fetch(es).")
+          f"{skipped_closed} closed (skipped); {len(board_cache)} board fetch(es)."
+          + (f" {freshly_swept} role(s) skipped: their boards were swept this run."
+             if freshly_swept else ""))
     if recleared:
         print(f"  Flagged {recleared} role(s) for re-assessment on the fuller JD.")
     for role, reason in evicted:
@@ -2559,7 +2581,10 @@ def rescore(dry_run=False):
     return 0
 
 
-def run(dry_run=False, max_age_days=1):
+def run(dry_run=False, max_age_days=1, swept=None):
+    """swept, when given, is a set the caller owns: run() adds the (ats, slug)
+    of every watchlist board whose fetch succeeded, so the follow-on reenrich
+    pass can skip roles those boards just refreshed (RC1-836)."""
     profile = load_json(DATA / "profile.json", {})
     search = load_json(DATA / "search.json", {})
     jobs = load_json(DATA / "jobs.json", {"schemaVersion": 2, "roles": [], "meta": {}})
@@ -2592,6 +2617,9 @@ def run(dry_run=False, max_age_days=1):
     cutoff = (datetime.date.today() - datetime.timedelta(days=max_age_days)).isoformat()
 
     candidates, live_boards = gather_candidates(search, log)
+    if swept is not None:
+        swept.update((s["ats"], (s["slug"] or "").lower()) for s in log["sources"]
+                     if "watchlist" in s and not _is_error_status(s.get("status")))
     sl = load_json(DATA / "search-log.json", {"schemaVersion": 1, "runs": []})
     report_source_health(log, prev_runs=sl.get("runs", []))
     mark_closed_listings(existing, live_boards, log)
@@ -2847,10 +2875,11 @@ def main():
     # persists new roles first (unless --dry-run), so the re-enrich pass sees and
     # fills them (e.g. SmartRecruiters JDs) in the same invocation. --sweep-only
     # stops after discovery.
-    rc = run(dry_run=args.dry_run, max_age_days=args.max_age_days)
+    swept = set()
+    rc = run(dry_run=args.dry_run, max_age_days=args.max_age_days, swept=swept)
     if rc == 0 and not args.sweep_only:
         print("\n— re-enrich pass —")
-        rc = reenrich(dry_run=args.dry_run)
+        rc = reenrich(dry_run=args.dry_run, swept=swept)
     sys.exit(rc)
 
 
