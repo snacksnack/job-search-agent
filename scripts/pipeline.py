@@ -44,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -261,6 +262,26 @@ def backup_sources(keep=20):
         note = f", {unchanged} unchanged (skipped)" if unchanged else ""
         print(f"Backed up {len(saved)} source file(s) -> data/backups/ ({stamp}){note}")
     return saved
+
+
+# Worker threads for the fetch fan-outs (RC1-837). These are public, unauthenticated
+# board APIs across hundreds of distinct hosts; 12 concurrent requests is modest per
+# host while cutting the sweep's wall time by roughly the worker count.
+FETCH_WORKERS = 12
+
+
+def parallel_fetch(items, fetch_one):
+    """Run fetch_one over items on up to FETCH_WORKERS threads; results come back
+    in input order, so callers' log records stay deterministic. fetch_one must do
+    network only, return its outcome (never raise), and leave every mutation of
+    shared state to the caller's thread — that keeps "a flaky source never blocks
+    the run" exactly where it always was, in the caller's per-item handling
+    (RC1-837)."""
+    items = list(items)
+    if len(items) <= 1:
+        return [fetch_one(it) for it in items]
+    with ThreadPoolExecutor(max_workers=min(FETCH_WORKERS, len(items))) as ex:
+        return list(ex.map(fetch_one, items))
 
 
 def http_get_json(url, timeout=20):
@@ -1396,18 +1417,21 @@ def gather_candidates(search, log):
     # "empty" (fetch succeeded, board has 0 postings — may be legit), or "error"
     # (fetch FAILED — bad slug, moved board, network). Failure must stay
     # distinguishable from an empty board so a dead slug gets noticed.
-    for entry in search.get("watchlist", []):
-        ats = entry.get("ats"); slug = entry.get("slug"); company = entry.get("company")
-        fetcher = ATS_FETCHERS.get(ats)
-        if not fetcher or not slug:
-            continue
-        rec = {"watchlist": company, "ats": ats, "slug": slug}
+    def _sweep_board(entry):
         try:
-            postings = fetcher(slug)
+            return entry, ATS_FETCHERS[entry["ats"]](entry["slug"]), None
         except urllib.error.HTTPError as e:
-            rec.update(status="error", error=f"HTTP {e.code}")
+            return entry, None, f"HTTP {e.code}"
         except (urllib.error.URLError, TimeoutError, ValueError) as e:
-            rec.update(status="error", error=str(e))
+            return entry, None, str(e)
+
+    sweepable = [e for e in search.get("watchlist", [])
+                 if ATS_FETCHERS.get(e.get("ats")) and e.get("slug")]
+    for entry, postings, err in parallel_fetch(sweepable, _sweep_board):
+        ats, slug, company = entry.get("ats"), entry.get("slug"), entry.get("company")
+        rec = {"watchlist": company, "ats": ats, "slug": slug}
+        if err is not None:
+            rec.update(status="error", error=err)
         else:
             board = live_boards.setdefault(company, {"urls": set(), "ids": set()})
             for raw in postings:
@@ -1421,22 +1445,29 @@ def gather_candidates(search, log):
     # 1b. Aggregator discovery feeds (RC1-276): searches[] entries with
     # method "api". Same three-outcome health recording as the watchlist,
     # plus "skipped" for feeds whose credentials are absent (Adzuna).
+    def _sweep_feed(item):
+        entry, fetcher = item
+        try:
+            return item, fetcher(entry.get("params") or {}), None
+        except urllib.error.HTTPError as e:
+            return item, None, f"HTTP {e.code}"
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            return item, None, str(e)
+
+    feeds = []
     for entry in search.get("searches", []):
         if entry.get("method") != "api" or not entry.get("enabled", False):
             continue
         key = entry.get("platform") or entry.get("source")
         fetcher = AGGREGATOR_FETCHERS.get(key)
-        if not fetcher:
-            continue
-        source_name = entry.get("source") or key
+        if fetcher:
+            feeds.append((entry, fetcher))
+    for (entry, fetcher), postings, err in parallel_fetch(feeds, _sweep_feed):
+        source_name = entry.get("source") or entry.get("platform")
         terms = [t.lower() for t in (entry.get("titleFilter") or AGG_DEFAULT_TERMS)]
         rec = {"aggregator": source_name}
-        try:
-            postings = fetcher(entry.get("params") or {})
-        except urllib.error.HTTPError as e:
-            rec.update(status="error", error=f"HTTP {e.code}")
-        except (urllib.error.URLError, TimeoutError, ValueError) as e:
-            rec.update(status="error", error=str(e))
+        if err is not None:
+            rec.update(status="error", error=err)
         else:
             if postings is None:
                 rec.update(status="skipped", error="ADZUNA_APP_ID/APP_KEY not set")
@@ -2098,8 +2129,15 @@ def enrich_from_ats(url, board_cache=None):
 # ATSes the watchlist sweep fetches with FULL JDs inline (Greenhouse content=true,
 # Lever/Ashby/Workable description fields). A board just swept on one of these has
 # nothing left for reenrich to fetch. SmartRecruiters stays out: its sweep is
-# list-only and reenrich is what fills the JD.
-FULL_JD_SWEEP_ATS = ("greenhouse", "lever", "ashby", "workable")
+# list-only and reenrich is what fills the JD. Fetchers are late-bound (lambda)
+# so tests that monkeypatch pipeline.fetch_* still intercept.
+_FULL_JD_FETCH = {
+    "greenhouse": lambda slug: fetch_greenhouse(slug),
+    "lever": lambda slug: fetch_lever(slug),
+    "ashby": lambda slug: fetch_ashby(slug),
+    "workable": lambda slug: fetch_workable(slug),
+}
+FULL_JD_SWEEP_ATS = tuple(_FULL_JD_FETCH)
 
 
 def reenrich(dry_run=False, min_gain=200, swept=None):
@@ -2134,6 +2172,8 @@ def reenrich(dry_run=False, min_gain=200, swept=None):
     updated = recleared = no_ats = not_found = unchanged = skipped_closed = 0
     freshly_swept = 0
     board_cache = {}                    # (ats, slug) -> postings, shared per run (RC1-835)
+
+    to_enrich = []
     for role in roles:
         if role.get("closed"):          # listing gone from the board; don't refetch
             skipped_closed += 1
@@ -2148,8 +2188,42 @@ def reenrich(dry_run=False, min_gain=200, swept=None):
                     and (parsed[0], parsed[1].lower()) in swept):
                 freshly_swept += 1
                 continue
+        to_enrich.append(role)
+
+    # Prefetch on worker threads (RC1-837): the distinct full-JD boards fill
+    # board_cache, and the per-posting detail ATSes (SmartRecruiters/Gem/
+    # BambooHR, plus urls _parse_ats_url can't read) prefetch per role. The
+    # serial loop below then runs the same logic it always did, with its
+    # fetches already answered; anything the prefetch missed just fetches
+    # serially, as before.
+    def _prefetch_board(key):
         try:
-            enriched = enrich_from_ats(ats_url, board_cache=board_cache)
+            return key, _FULL_JD_FETCH[key[0]](key[1])
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
+            return key, []
+
+    boards = sorted({p for p in (_parse_ats_url(r.get("atsUrl") or "") for r in to_enrich)
+                     if p and p[0] in FULL_JD_SWEEP_ATS})
+    board_cache.update(parallel_fetch(boards, _prefetch_board))
+
+    def _prefetch_detail(role):
+        try:
+            return role.get("id"), enrich_from_ats(role.get("atsUrl") or "",
+                                                   board_cache=board_cache)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
+            return role.get("id"), None
+
+    detail_roles = [r for r in to_enrich
+                    if (_parse_ats_url(r.get("atsUrl") or "") or ("",))[0]
+                    not in FULL_JD_SWEEP_ATS]
+    prefetched = dict(parallel_fetch(detail_roles, _prefetch_detail))
+
+    for role in to_enrich:
+        ats_url = role.get("atsUrl") or ""
+        try:
+            rid = role.get("id")
+            enriched = (prefetched[rid] if rid in prefetched
+                        else enrich_from_ats(ats_url, board_cache=board_cache))
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
             enriched = None
         if not enriched:
@@ -2453,17 +2527,19 @@ def verify_open(dry_run=False, stale_days=VERIFY_STALE_DAYS, board_limit=VERIFY_
           f"fetching {len(picked)}, deferring {len(deferred)}. "
           f"{no_ats} role(s) have no resolvable ATS url (use --resolve-ats).")
 
-    live_boards, failed = {}, []
-    for key in picked:
-        ats, slug = key
-        fetcher = ATS_FETCHERS.get(ats)
+    def _verify_board(key):
+        fetcher = ATS_FETCHERS.get(key[0])
         if not fetcher:
-            failed.append((key, "no fetcher"))
-            continue
+            return key, None, "no fetcher"
         try:
-            postings = fetcher(slug)
+            return key, fetcher(key[1]), None
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError) as e:
-            failed.append((key, str(e)))
+            return key, None, str(e)
+
+    live_boards, failed = {}, []
+    for key, postings, err in parallel_fetch(picked, _verify_board):
+        if err is not None:
+            failed.append((key, err))
             continue
         # One board can serve roles stored under several company spellings, so key
         # the diff by each stale role's own company string.
