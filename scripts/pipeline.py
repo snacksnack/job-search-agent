@@ -141,6 +141,17 @@ NON_US_RE = re.compile(
     r"japan|china|hong kong|brazil|mexico|argentina|colombia|israel|uae|"
     r"london|dublin|berlin|munich|paris|madrid|barcelona|amsterdam|"
     r"toronto|vancouver|bangalore|bengaluru|hyderabad|pune|sydney|melbourne|tokyo|"
+    # RC1-843: the Gulf, Eastern Europe, Asia, Africa and LATAM were absent, so
+    # "Dubai (Remote)", "Riyadh (Remote)" and "Bulgaria" passed the US-remote
+    # scope check. US-colliding names stay out on purpose: Georgia (US state),
+    # Lima OH, Mena AR, Warsaw IN, Moscow ID (the countries cover those seats).
+    r"dubai|abu dhabi|riyadh|saudi arabia|qatar|doha|bahrain|kuwait|"
+    r"bulgaria|serbia|croatia|slovakia|slovenia|estonia|latvia|lithuania|"
+    r"ukraine|russia|turkey|istanbul|"
+    r"south korea|seoul|taiwan|taipei|vietnam|thailand|bangkok|indonesia|"
+    r"jakarta|malaysia|philippines|manila|"
+    r"egypt|cairo|nigeria|lagos|kenya|nairobi|south africa|cape town|johannesburg|"
+    r"chile|peru|ecuador|uruguay|bolivia|venezuela|costa rica|guatemala|"
     # Canadian provinces: a posting often names only the province ("Ontario -
     # Remote"), which passed the US-remote scope check because just the cities
     # and "canada" were listed -- OpenAI's "Support Delivery Lead - Toronto"
@@ -2746,6 +2757,7 @@ def run(dry_run=False, max_age_days=1, swept=None):
     new_roles = []
     batch_urls, batch_ids, batch_cts = set(), set(), set()
     changed_active, changed_decided, changed_ids, reassessing = [], [], set(), 0
+    loc_evict = []                     # RC1-843: changed roles now out of scope
     merged_cross_source, merged_ids = [], set()
     rescue_pending = []
     rejects = []
@@ -2771,6 +2783,16 @@ def run(dry_run=False, max_age_days=1, swept=None):
             # collapses, not a content change of the stored role -> plain skip.
             ex_url = (ex.get("url") or "").rstrip("/")
             if ukey and ex_url and ukey != ex_url:
+                continue
+            # RC1-843: same id/url slot, but the incoming location names a
+            # different place and the urls can't prove it is the same posting
+            # (one side is unknown). Treat it as a sibling, like the cases
+            # above: letting it through handed Braze's NYC TAM row a "Tokyo"
+            # location via apply_content_change. Identical urls fall through —
+            # that IS the stored posting, and a real location change on it is
+            # re-tested right after apply_content_change below.
+            if ((not ukey or not ex_url) and
+                    not same_posting_location(ex.get("location"), role.get("location"))):
                 continue
         elif ckey and by_ct.get(ckey) is not None:
             # RC1-296: neither index matched, but this company+title is already on
@@ -2803,6 +2825,18 @@ def run(dry_run=False, max_age_days=1, swept=None):
                 if ex.get("id") in decided:
                     changed_decided.append(ex)
                 else:
+                    # RC1-843: a content change can move the posting out of the
+                    # location scope (the stored location was empty, or the same
+                    # posting genuinely moved). Re-test it; an undecided,
+                    # non-userSaved role that now fails leaves the board the same
+                    # way refilter would evict it — archived with its assessment
+                    # kept, and logged with its detail.
+                    ok_loc, loc_reason = location_ok(ex, profile)
+                    if not ok_loc and not ex.get("userSaved"):
+                        loc_evict.append(
+                            (ex, f"{loc_reason} (location changed on re-seen "
+                                 f"posting: now '{ex.get('location')}')"))
+                        continue
                     if desc_changed and flag_stale_assessment(ex):
                         reassessing += 1
                     pct, is_priority = score(ex, profile)
@@ -2931,6 +2965,11 @@ def run(dry_run=False, max_age_days=1, swept=None):
     if long_closed:
         archive_evicted(jobs, long_closed, log["startedAt"])
         print(f"Archived {len(long_closed)} long-closed undecided role(s) -> data/archive.json.")
+
+    if loc_evict:
+        archive_evicted(jobs, loc_evict, log["startedAt"])
+        print(f"Archived {len(loc_evict)} changed role(s) now outside the location "
+              f"scope -> data/archive.json.")
 
     jobs.setdefault("meta", {})["lastRun"] = TODAY
     jobs["meta"]["totalRoles"] = len(jobs["roles"])
