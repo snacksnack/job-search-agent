@@ -47,6 +47,22 @@ class LocationTests(unittest.TestCase):
     def test_us_remote_with_foreign_city_kept(self):
         self.assertTrue(self._ok("US-Remote, London, England UK", remote_status="remote"))
 
+    def test_gulf_asia_and_other_regions_excluded(self):
+        # RC1-843: these reached the board because the tokens were missing.
+        for loc in ["Dubai (Remote)", "Riyadh (Remote)", "Remote - Saudi Arabia",
+                    "Doha, Qatar", "Bulgaria", "-REMOTE, BULGARIA-",
+                    "Seoul, South Korea", "Taipei, Taiwan", "Bangkok, Thailand",
+                    "Remote - Philippines", "Lagos, Nigeria", "Santiago, Chile",
+                    "Istanbul, Turkey", "Cairo, Egypt"]:
+            ok, reason = pipeline.location_ok(
+                {"location": loc, "remoteStatus": "remote", "remoteNotes": ""}, self.p)
+            self.assertFalse(ok, f"expected exclude for {loc!r}")
+            self.assertIn("locationNonUS", reason)
+
+    def test_us_signal_still_outranks_new_tokens(self):
+        self.assertTrue(self._ok("Remote (San Francisco or Dubai)", remote_status="remote"))
+        self.assertTrue(self._ok("Austin, TX or Riyadh (Remote)", remote_status="remote"))
+
     def test_hybrid_outside_metro_excluded(self):
         self.assertFalse(self._ok("Austin, TX (Hybrid)"))
         self.assertFalse(self._ok("Onsite San Francisco", remote_status="onsite"))
