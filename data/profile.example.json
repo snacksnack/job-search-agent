@@ -63,7 +63,17 @@
         "roadmapping & milestone tracking"
       ]
     },
-    "skillMatchSummary": "One-paragraph elevator summary of who you are, used as context for the skill-match assessment."
+    "skillMatchSummary": "One-paragraph elevator summary of who you are, used as context for the skill-match assessment.",
+    "portfolio": [
+      {
+        "name": "Project name",
+        "category": "Short category, e.g. Platform migration",
+        "lead": "One-line description of what it does.",
+        "description": "A few sentences on how it works.",
+        "headlineResult": "The measured outcome, with the number.",
+        "technologies": "Comma-separated stack"
+      }
+    ]
   },
   "preferences": {
     "salaryTarget": 150000,

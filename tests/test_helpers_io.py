@@ -57,6 +57,21 @@ class SkillMatchIoTests(unittest.TestCase):
         self.assertEqual(unknown, ["nope"])
 
 
+    def test_context_carries_portfolio(self):
+        profile = {"candidate": {
+            "skills": {"languages": ["Python"]}, "skillMatchSummary": "TPM",
+            "portfolio": [{"name": "Migrator", "lead": "Migrates things."}]}}
+        ctx = skill_match.candidate_context(profile)
+        self.assertEqual(ctx["skills"], {"languages": ["Python"]})
+        self.assertEqual(ctx["summary"], "TPM")
+        self.assertEqual(ctx["portfolio"][0]["name"], "Migrator")
+
+    def test_context_without_portfolio_is_empty_list(self):
+        ctx = skill_match.candidate_context({"candidate": {"skills": {}}})
+        self.assertEqual(ctx["portfolio"], [])
+        self.assertEqual(ctx["summary"], "")
+
+
 class WebEnrichIoTests(unittest.TestCase):
     def setUp(self):
         self._orig_data, self._orig_jobs = web_enrich.DATA, web_enrich.JOBS_PATH

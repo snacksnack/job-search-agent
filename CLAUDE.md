@@ -19,7 +19,7 @@ scripts/
                     score, dedup, write (2,100 lines; no LLM, no browser)
   serve.py          the local board server on 127.0.0.1:8000
   render.py         pure HTML rendering; markup/CSS/JS in scripts/assets/
-  skill_match.py    --list-pending / --apply / --stats  (I/O only)
+  skill_match.py    --list-pending / --context / --apply / --stats (I/O only)
   web_enrich.py     same shape, for source-only roles with no ATS API
   title_rescue.py   title-tier rescue rules
 skills/    job-search-setup, daily-job-search, tailored-materials,

@@ -13,6 +13,10 @@ only the deterministic, token-free plumbing around it:
                    read (id, company, title, location, description). Keeps the
                    subagent's token use scoped to new JDs, not the whole file.
 
+  --context        Print the candidate context the subagent assesses against:
+                   profile skills, the summary, and the portfolio projects
+                   (RC1-834), so portfolio work counts as evidence, not a gap.
+
   --apply FILE     Merge assessments back into data/jobs.json atomically. FILE is
                    JSON: either a {id: {matched, gaps, rationale}} map or a list of
                    {id, matched, gaps, rationale} objects. Each role gets a
@@ -141,12 +145,29 @@ def _load_profile():
         return {}
 
 
+def candidate_context(profile=None):
+    """RC1-834: what the skill-match subagent reads besides the JD.
+
+    Skills and the summary come from the resume; `portfolio` lists shipped
+    projects (name, lead, description, technologies) so a JD ask the portfolio
+    already covers is matched, not reported as a gap. Missing keys are empty.
+    """
+    cand = (profile if profile is not None else _load_profile()).get("candidate", {})
+    return {
+        "skills": cand.get("skills", {}),
+        "summary": cand.get("skillMatchSummary", ""),
+        "portfolio": list(cand.get("portfolio", [])),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="Skill-match I/O helper (LLM assessment, Option B)")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--list-pending", action="store_true", help="print roles needing assessment (JSON)")
     g.add_argument("--apply", metavar="FILE", help="merge an assessments JSON file into jobs.json")
     g.add_argument("--stats", action="store_true", help="print assessed/pending counts")
+    g.add_argument("--context", action="store_true",
+                   help="print the candidate context (skills, summary, portfolio) as JSON")
     ap.add_argument("--all", action="store_true", help="with --list-pending: list ALL roles (force re-assessment)")
     ap.add_argument("--limit", type=int, default=None, help="with --list-pending: cap how many roles to emit")
     ap.add_argument("--max-desc-chars", type=int, default=DEFAULT_MAX_DESC, help="truncate each description")
@@ -160,6 +181,11 @@ def main():
         stale = sum(1 for r in roles if r.get("skillMatch") and r.get("reassessSuggested"))
         print(f"total={len(roles)} assessed={assessed} pending={len(roles) - assessed} "
               f"reassess={stale}")
+        return 0
+
+    if args.context:
+        json.dump(candidate_context(), sys.stdout, indent=2, ensure_ascii=False)
+        sys.stdout.write("\n")
         return 0
 
     if args.list_pending:
