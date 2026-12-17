@@ -34,11 +34,11 @@ list-only — and rescoring). One command, no second step.
 import argparse
 import datetime
 import difflib
+import gzip
 import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import urllib.error
 import urllib.parse
@@ -197,34 +197,60 @@ def load_json(path, default):
         return json.load(f)
 
 
+def _snapshot_bytes(path):
+    """A snapshot's original contents, transparently through gzip (new snapshots)
+    or plain .json (legacy ones)."""
+    if path.name.endswith(".gz"):
+        with gzip.open(path, "rb") as f:
+            return f.read()
+    return Path(path).read_bytes()
+
+
 def backup_sources(keep=20):
     """Snapshot the source-of-truth files BEFORE any mutation so a bad run, a
     corrupt write, or an external delete (e.g. `git clean`) can't lose your data.
-    Timestamped copies go to data/backups/; only the newest `keep` per file are kept.
-    Safe and cheap (plain file copies); skipped automatically under --dry-run."""
+    Gzipped, timestamped copies go to data/backups/; a file whose content matches
+    its newest snapshot is not re-copied, and only the newest `keep` snapshots per
+    file are kept (RC1-841). Legacy plain-.json snapshots are still compared
+    against and pruned. Skipped automatically under --dry-run."""
     backups = DATA / "backups"
     backups.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    saved = []
+    saved, unchanged = [], 0
     for name in ("jobs.json", "state.json", "profile.json", "search.json"):
         src = DATA / name
         if not src.exists():
             continue
         try:
-            shutil.copy2(src, backups / f"{src.stem}-{stamp}{src.suffix}")
+            raw = src.read_bytes()
+            # The timestamp in the name orders plain and gzipped snapshots alike.
+            snaps = sorted(list(backups.glob(f"{src.stem}-*{src.suffix}"))
+                           + list(backups.glob(f"{src.stem}-*{src.suffix}.gz")),
+                           key=lambda p: p.name)
+            if snaps:
+                try:
+                    if _snapshot_bytes(snaps[-1]) == raw:
+                        unchanged += 1
+                        continue
+                except OSError:
+                    pass          # unreadable newest snapshot: take a fresh one
+            dest = backups / f"{src.stem}-{stamp}{src.suffix}.gz"
+            with gzip.open(dest, "wb") as f:
+                f.write(raw)
             saved.append(name)
+            snaps.append(dest)
         except OSError as e:
             print(f"  backup warning: could not copy {name}: {e}")
             continue
         # prune: keep only the newest `keep` snapshots for this file
-        snaps = sorted(backups.glob(f"{src.stem}-*{src.suffix}"))
         for old in snaps[:-keep]:
             try:
                 old.unlink()
             except OSError:
                 pass
-    if saved:
-        print(f"Backed up {len(saved)} source file(s) -> data/backups/ ({stamp})")
+    if saved or unchanged:
+        note = f", {unchanged} unchanged (skipped)" if unchanged else ""
+        print(f"Backed up {len(saved)} source file(s) -> data/backups/ ({stamp}){note}")
     return saved
 
 
