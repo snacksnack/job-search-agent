@@ -95,6 +95,7 @@
     ],
     "locationRule": {
       "includeRemoteScope": "US",
+      "homeState": "NY",
       "metroIncludeAnyArrangement": [
         "New York City",
         "NYC",

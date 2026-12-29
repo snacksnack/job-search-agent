@@ -125,6 +125,7 @@ Write the profile using exactly this schema (omit nothing; use `null` or `""`/`[
     "seniorityLevels": ["Senior", "Staff", "Principal"],
     "locationRule": {
       "includeRemoteScope": "US",
+      "homeState": "NY",
       "metroIncludeAnyArrangement": ["New York City", "NYC", "New York, NY", "Brooklyn", "Manhattan", "NY metro", "Greater New York"],
       "excludeOnsiteOrHybridOutsideMetro": true,
       "notes": "Include fully-remote US roles OR any NYC-metro role in any arrangement; exclude hybrid/onsite tied outside the NYC metro."
