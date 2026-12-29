@@ -36,6 +36,7 @@ import datetime
 import difflib
 import gzip
 import hashlib
+import html
 import json
 import os
 import re
@@ -1030,9 +1031,18 @@ def _seniority_ceiling_hit(t, profile):
     return None
 
 
+# Whole word, so "Internal Tools" and "International" are untouched.
+INTERNSHIP_RE = re.compile(r"(?<![a-z])intern(?:ship)?s?(?![a-z])")
+
+
 def title_decision(title, profile):
     t = _title_text(title)
     prep = _title_prep(profile)
+    # Before always-include for the same reason as the ceiling below: "Summer
+    # Internship: Solutions Engineering" contains an always-include title, so the
+    # junior skip rule never saw it (RC1-886).
+    if INTERNSHIP_RE.search(t):
+        return False, "titleMismatch: Internship"
     hit = _seniority_ceiling_hit(t, profile)
     if hit:
         return False, "titleMismatch: Seniority too high (people-leadership)"
@@ -1179,7 +1189,80 @@ def location_ok(role, profile):
     return True, None                      # unknown -> inclusive default
 
 
+US_STATES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
+    "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "DC": "District of Columbia",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois",
+    "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan",
+    "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri", "MT": "Montana",
+    "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey",
+    "NM": "New Mexico", "NY": "New York", "NC": "North Carolina", "ND": "North Dakota",
+    "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania",
+    "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee",
+    "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+    "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+}
+_STATE_CODES = {name: code for code, name in US_STATES.items()}
+# Longest name first, so "West Virginia" is not read as "Virginia".
+_STATE_RE = re.compile(r"\b(" + "|".join(sorted(_STATE_CODES, key=len, reverse=True))
+                       + "|" + "|".join(US_STATES) + r")\b")
+_STATE_LIST_RE = re.compile(r"\b(?:following|these)\s+(?:U\.?S\.?\s+)?states\b", re.I)
+_RESIDENCY_RE = re.compile(
+    r"\b(?:resid\w+|based|liv(?:e|ing)|located|hir(?:e|ing)|remote(?:ly)?)\b", re.I)
+_PAY_RE = re.compile(r"\b(?:salary|compensation|pay|wage)\b", re.I)
+_NEGATED_RE = re.compile(r"\b(?:not|cannot|unable|except|exclud\w+)\b|n['\u2019]t\b", re.I)
+
+
+def state_list_ok(role, profile):
+    """Reject a role whose JD lists the states it hires in and omits the user's.
+
+    "USA (Remote)" can still be closed to a New York resident: BCBS of Rhode
+    Island's FDE scored 80 while its JD permits twelve other states (RC1-886).
+    Only an explicit residency list counts. A pay-disclosure list names states for
+    another reason, a list that runs into the end of the text may be truncated,
+    and a role located in the user's metro is open to them by definition. No
+    `locationRule.homeState` in the profile turns the check off."""
+    lr = profile.get("preferences", {}).get("locationRule", {})
+    home = (lr.get("homeState") or "").upper()
+    raw = role.get("fullDescription") or role.get("description") or ""
+    if home not in US_STATES or "states" not in raw.lower():
+        return True, None
+    location = (role.get("location") or "").lower()
+    if (NY_METRO_RE.search(location)
+            or any(m.lower() in location for m in lr.get("metroIncludeAnyArrangement", []))):
+        return True, None
+    # ATS JDs arrive HTML-escaped, some of them twice.
+    text = html.unescape(html.unescape(raw))
+    text = " ".join(re.sub(r"<[^>]+>", " ", text).split())
+    closed = False
+    for m in _STATE_LIST_RE.finditer(text):
+        lead = re.split(r"[.!?]\s", text[max(0, m.start() - 160):m.start()])[-1]
+        if not _RESIDENCY_RE.search(lead) or _PAY_RE.search(lead):
+            continue
+        states, end = set(), m.end()
+        for hit in _STATE_RE.finditer(text, m.end()):
+            if hit.start() - end > (25 if states else 120):
+                break
+            states.add(_STATE_CODES.get(hit.group(1), hit.group(1)))
+            end = hit.end()
+        if len(states) < 2 or len(text) - end < 3:
+            continue
+        if _NEGATED_RE.search(lead):
+            closed = closed or home in states
+        elif home in states:
+            return True, None
+        else:
+            closed = True
+    if closed:
+        return False, f"descriptionSkip: remote only in listed states, not {home}"
+    return True, None
+
+
 def description_ok(role, profile):
+    ok, reason = state_list_ok(role, profile)
+    if not ok:
+        return ok, reason
     skips = profile.get("matching", {}).get("descriptionSkips", [])
     if not skips:
         return True, None
